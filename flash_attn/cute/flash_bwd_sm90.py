@@ -788,6 +788,7 @@ class FlashAttentionBackwardSm90:
         )
         TileSchedulerCls = partial(TileScheduler.create, tile_sched_params)
         sparse_work = None
+        valid_work = Boolean(True)
         if const_expr(sparse_q_split is not None):
             schedule, _, _ = sparse_q_split
             work_idx, _, _ = cute.arch.block_idx()
@@ -800,7 +801,9 @@ class FlashAttentionBackwardSm90:
                 schedule[work_idx, 5],
             )
 
-        if warp_idx < 4:
+            valid_work = sparse_work[0] >= 0
+
+        if valid_work and warp_idx < 4:
             cute.arch.setmaxregister_decrease(self.num_producer_regs)
             if warp_idx == 0:
                 self.load(
@@ -843,7 +846,7 @@ class FlashAttentionBackwardSm90:
                     mdQ_semaphore,
                     sparse_work,
                 )
-        else:
+        elif valid_work:
             tidx, _, _ = cute.arch.thread_idx()
             tidx = tidx - 128
             mma_args = (

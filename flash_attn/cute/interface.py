@@ -2141,7 +2141,6 @@ def _flash_attn_bwd(
     learnable_sink: Optional[torch.Tensor] = None,
     *,
     config: BwdConfig | None = None,
-    _sm90_sparse_q_split=None,
 ) -> Tuple[torch.Tensor, ...]:
     """Attention backward. ``config`` replaces the selected BwdConfig and is validated.
 
@@ -2243,13 +2242,6 @@ def _flash_attn_bwd(
     else:
         validate_bwd_config(config, inputs)
     tile_m, tile_n = config.tile_m, config.tile_n
-    if _sm90_sparse_q_split is not None:
-        assert (
-            arch // 10 == 9 and block_sparse_tensors is not None
-            and not deterministic and not causal and not local
-            and num_head == num_head_kv
-            and (tile_m, tile_n, head_dim, head_dim_v) == (64, 128, 192, 128)
-        ), "The experimental schedule requires SM90 KV128 MHA without native causal, local, or deterministic scheduling"
     cluster_size = config.cluster_size
     q_subtile_factor = bwd_q_subtile_factor(config, inputs)
     kv_subtile_factor = config_kv_subtile_factor(config, inputs)
@@ -2562,6 +2554,25 @@ def _flash_attn_bwd(
                     "deterministic block-sparse backward requires block_sparse_tensors.spt "
                     "to match dq_write_order direction"
                 )
+    _sm90_sparse_q_split = None
+    split_destinations = None
+    if (
+        arch // 10 == 9 and normalized_block_sparse_tensors is not None
+        and not fake_mode and not deterministic and not causal and not local
+        and batch_size == 1 and num_head == num_head_kv
+        and (tile_m, tile_n, head_dim, head_dim_v) == (64, 128, 192, 128)
+        and dk.stride(-1) == 1 and dv.stride(-1) == 1
+    ):
+        budget = int(os.environ.get("FLASH_ATTENTION_SM90_SPARSE_Q_SPLIT_BUDGET", "0"))
+        counts = normalized_block_sparse_tensors.mask_block_cnt
+        # The experimental planner sorts all tile counts in a single Triton program.
+        if budget > 0 and counts.numel() <= 1024:
+            from flash_attn.cute.sm90_sparse_q_split import prepare_split_q
+
+            budget = min(budget, get_num_sms_for_selection(device.index, arch))
+            _sm90_sparse_q_split, split_destinations = prepare_split_q(
+                counts, normalized_block_sparse_tensors.full_block_cnt, budget
+            )
     # Everything that selects codegen comes from the config or the problem facts below.
     compile_key = (
         arch,
@@ -2872,6 +2883,12 @@ def _flash_attn_bwd(
             hdim_multiple_of=hdim_multiple_of,
             accum_order=dKVaccum_order,
         )
+
+    if split_destinations is not None:
+        from flash_attn.cute.sm90_sparse_q_split import finalize_split_q
+
+        _, partial_dk, partial_dv = _sm90_sparse_q_split
+        finalize_split_q(split_destinations, partial_dk, partial_dv, dk, dv)
 
     return (dq, dk, dv) if learnable_sink is None else (dq, dk, dv, dsink)
 
