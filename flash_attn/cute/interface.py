@@ -2141,6 +2141,7 @@ def _flash_attn_bwd(
     learnable_sink: Optional[torch.Tensor] = None,
     *,
     config: BwdConfig | None = None,
+    _sm90_sparse_q_split=None,
 ) -> Tuple[torch.Tensor, ...]:
     """Attention backward. ``config`` replaces the selected BwdConfig and is validated.
 
@@ -2242,6 +2243,13 @@ def _flash_attn_bwd(
     else:
         validate_bwd_config(config, inputs)
     tile_m, tile_n = config.tile_m, config.tile_n
+    if _sm90_sparse_q_split is not None:
+        assert (
+            arch // 10 == 9 and block_sparse_tensors is not None
+            and not deterministic and not causal and not local
+            and num_head == num_head_kv
+            and (tile_m, tile_n, head_dim, head_dim_v) == (64, 128, 192, 128)
+        ), "The experimental schedule requires SM90 KV128 MHA without native causal, local, or deterministic scheduling"
     cluster_size = config.cluster_size
     q_subtile_factor = bwd_q_subtile_factor(config, inputs)
     kv_subtile_factor = config_kv_subtile_factor(config, inputs)
@@ -2613,7 +2621,7 @@ def _flash_attn_bwd(
             + (4 if cu_seqlens_q is not None or seqused_q is not None else 0)
         )
         bwd_tensormap_workspace = torch.empty((n_ctas, n_desc, 16), dtype=torch.int64, device=device)
-    compile_key = compile_key + (bwd_tensormap_workspace is not None,)
+    compile_key = compile_key + (bwd_tensormap_workspace is not None, _sm90_sparse_q_split is not None)
     compiled_bwd = _flash_attn_bwd.compile_cache.get(compile_key)
     if compiled_bwd is None:
         current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
@@ -2761,6 +2769,11 @@ def _flash_attn_bwd(
                 if bwd_tensormap_workspace is not None
                 else None
             )
+        if arch // 10 == 9:
+            compile_args.append(
+                tuple(to_cute_tensor(t) for t in _sm90_sparse_q_split)
+                if _sm90_sparse_q_split is not None else None
+            )
         compile_args.append(current_stream)
 
         # TODO: check @can_implement
@@ -2804,6 +2817,8 @@ def _flash_attn_bwd(
         ]
         if arch // 10 in [9, 10, 11]:
             call_args.append(bwd_tensormap_workspace)
+        if arch // 10 == 9:
+            call_args.append(_sm90_sparse_q_split)
         compiled_bwd(*call_args)
     # Postprocess: convert dq_accum from float32 to dq in bf16/fp16
     if arch // 10 == 9:

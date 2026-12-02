@@ -1681,6 +1681,7 @@ def produce_block_sparse_q_loads_bwd_sm90(
     Q_stage_eq_dO_stage: cutlass.Constexpr,
     q_subtile_factor: cutlass.Constexpr,
     m_block_max: int,
+    q_range=None,
 ):
     """SM90 backward block sparse loading with separate partial/full loops.
 
@@ -1702,7 +1703,18 @@ def produce_block_sparse_q_loads_bwd_sm90(
 
     kv_loaded = False
 
-    for iter_idx in cutlass.range(curr_q_cnt * q_subtile_factor, unroll=1):
+    partial_begin, partial_end = Int32(0), curr_q_cnt
+    full_begin, full_end = Int32(0), curr_full_cnt
+    if const_expr(q_range is not None):
+        begin, end = q_range
+        partial_begin = min(begin, curr_q_cnt)
+        partial_end = min(end, curr_q_cnt)
+        full_begin = max(begin - curr_q_cnt, 0)
+        full_end = max(end - curr_q_cnt, 0)
+
+    for iter_idx in cutlass.range(
+        partial_begin * q_subtile_factor, partial_end * q_subtile_factor, unroll=1
+    ):
         sparse_idx = iter_idx // q_subtile_factor
         subtile_offset = iter_idx % q_subtile_factor
         m_block = curr_q_idx[sparse_idx] * q_subtile_factor + subtile_offset
@@ -1728,7 +1740,9 @@ def produce_block_sparse_q_loads_bwd_sm90(
             kv_loaded = True
 
     if const_expr(full_cnt is not None):
-        for iter_idx in cutlass.range(curr_full_cnt * q_subtile_factor, unroll=1):
+        for iter_idx in cutlass.range(
+            full_begin * q_subtile_factor, full_end * q_subtile_factor, unroll=1
+        ):
             sparse_idx = iter_idx // q_subtile_factor
             subtile_offset = iter_idx % q_subtile_factor
             m_block = curr_full_idx[sparse_idx] * q_subtile_factor + subtile_offset
@@ -1775,6 +1789,7 @@ def consume_block_sparse_mma_bwd_sm90(
     q_subtile_factor: cutlass.Constexpr = 1,
     m_block_max: int = 0,
     aux_data: AuxData = AuxData(),
+    q_range=None,
 ):
     """SM90 backward block sparse MMA consumption with separate partial/full loops.
 
@@ -1821,7 +1836,18 @@ def consume_block_sparse_mma_bwd_sm90(
         aux_data=aux_data,
     )
 
-    for iter_idx in cutlass.range(curr_q_cnt * q_subtile_factor, unroll=1):
+    partial_begin, partial_end = Int32(0), curr_q_cnt
+    full_begin, full_end = Int32(0), curr_full_cnt
+    if const_expr(q_range is not None):
+        begin, end = q_range
+        partial_begin = min(begin, curr_q_cnt)
+        partial_end = min(end, curr_q_cnt)
+        full_begin = max(begin - curr_q_cnt, 0)
+        full_end = max(end - curr_q_cnt, 0)
+
+    for iter_idx in cutlass.range(
+        partial_begin * q_subtile_factor, partial_end * q_subtile_factor, unroll=1
+    ):
         sparse_idx = iter_idx // q_subtile_factor
         subtile_offset = iter_idx % q_subtile_factor
         m_block = curr_q_idx[sparse_idx] * q_subtile_factor + subtile_offset
@@ -1839,7 +1865,9 @@ def consume_block_sparse_mma_bwd_sm90(
             dKV_accumulate = True
 
     if const_expr(full_cnt is not None):
-        for iter_idx in cutlass.range(curr_full_cnt * q_subtile_factor, unroll=1):
+        for iter_idx in cutlass.range(
+            full_begin * q_subtile_factor, full_end * q_subtile_factor, unroll=1
+        ):
             sparse_idx = iter_idx // q_subtile_factor
             subtile_offset = iter_idx % q_subtile_factor
             m_block = curr_full_idx[sparse_idx] * q_subtile_factor + subtile_offset
@@ -1902,6 +1930,7 @@ def dQaccum_store_block_sparse_bwd_sm90(
     num_dQ_warp_groups: cutlass.Constexpr,
     num_threads_per_warp_group: cutlass.Constexpr,
     tma_copy_bytes_dQ,
+    q_range=None,
 ):
     """SM90 backward block sparse dQaccum store with separate partial/full loops.
 
@@ -1918,7 +1947,18 @@ def dQaccum_store_block_sparse_bwd_sm90(
         curr_full_cnt = Int32(0)
         curr_full_idx = None
 
-    for iter_idx in cutlass.range(curr_q_cnt * q_subtile_factor, unroll=1):
+    partial_begin, partial_end = Int32(0), curr_q_cnt
+    full_begin, full_end = Int32(0), curr_full_cnt
+    if const_expr(q_range is not None):
+        begin, end = q_range
+        partial_begin = min(begin, curr_q_cnt)
+        partial_end = min(end, curr_q_cnt)
+        full_begin = max(begin - curr_q_cnt, 0)
+        full_end = max(end - curr_q_cnt, 0)
+
+    for iter_idx in cutlass.range(
+        partial_begin * q_subtile_factor, partial_end * q_subtile_factor, unroll=1
+    ):
         sparse_idx = iter_idx // q_subtile_factor
         subtile_offset = iter_idx % q_subtile_factor
         m_block = curr_q_idx[sparse_idx] * q_subtile_factor + subtile_offset
@@ -1934,7 +1974,9 @@ def dQaccum_store_block_sparse_bwd_sm90(
             )
 
     if const_expr(full_cnt is not None):
-        for iter_idx in cutlass.range(curr_full_cnt * q_subtile_factor, unroll=1):
+        for iter_idx in cutlass.range(
+            full_begin * q_subtile_factor, full_end * q_subtile_factor, unroll=1
+        ):
             sparse_idx = iter_idx // q_subtile_factor
             subtile_offset = iter_idx % q_subtile_factor
             m_block = curr_full_idx[sparse_idx] * q_subtile_factor + subtile_offset

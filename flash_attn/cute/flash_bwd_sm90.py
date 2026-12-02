@@ -378,6 +378,7 @@ class FlashAttentionBackwardSm90:
         tensormap_workspace: Optional[
             cute.Tensor
         ] = None,  # (num_ctas, 2, 16) Int64: K, V descriptors per CTA
+        sparse_q_split=None,
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -560,6 +561,8 @@ class FlashAttentionBackwardSm90:
 
         tile_sched_params = TileScheduler.to_underlying_arguments(tile_sched_args)
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
+        if const_expr(sparse_q_split is not None):
+            grid_dim = (sparse_q_split[0].shape[0], 1, 1)
 
         LOG2_E = math.log2(math.e)
         if const_expr(self.score_mod is None):
@@ -637,6 +640,7 @@ class FlashAttentionBackwardSm90:
             mdV_semaphore,
             window_size_left,
             window_size_right,
+            sparse_q_split,
         ).launch(
             grid=grid_dim,
             block=[self.num_threads, 1, 1],
@@ -695,6 +699,7 @@ class FlashAttentionBackwardSm90:
         mdV_semaphore: Optional[cute.Tensor] = None,
         window_size_left: Optional[Int32] = None,
         window_size_right: Optional[Int32] = None,
+        sparse_q_split=None,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
@@ -782,6 +787,18 @@ class FlashAttentionBackwardSm90:
             swap_AB=self.SdP_swapAB,
         )
         TileSchedulerCls = partial(TileScheduler.create, tile_sched_params)
+        sparse_work = None
+        if const_expr(sparse_q_split is not None):
+            schedule, _, _ = sparse_q_split
+            work_idx, _, _ = cute.arch.block_idx()
+            sparse_work = (
+                schedule[work_idx, 0],
+                schedule[work_idx, 1],
+                schedule[work_idx, 2],
+                schedule[work_idx, 3],
+                schedule[work_idx, 4],
+                schedule[work_idx, 5],
+            )
 
         if warp_idx < 4:
             cute.arch.setmaxregister_decrease(self.num_producer_regs)
@@ -813,6 +830,7 @@ class FlashAttentionBackwardSm90:
                     TileSchedulerCls,
                     blocksparse_tensors,
                     qhead_per_kvhead_divmod,
+                    sparse_work,
                 )
             if warp_idx == 1:
                 self.dQaccum_store(
@@ -823,6 +841,7 @@ class FlashAttentionBackwardSm90:
                     SeqlenInfoCls,
                     blocksparse_tensors,
                     mdQ_semaphore,
+                    sparse_work,
                 )
         else:
             tidx, _, _ = cute.arch.thread_idx()
@@ -862,6 +881,8 @@ class FlashAttentionBackwardSm90:
                 fastdiv_mods,
                 blocksparse_tensors,
                 qhead_per_kvhead_divmod,
+                sparse_work,
+                sparse_q_split,
             )
             if const_expr(self.num_wg_dQ == self.num_wg_mma):
                 # Both WGs compute dQ
@@ -906,6 +927,7 @@ class FlashAttentionBackwardSm90:
         TileSchedulerCls: Callable,
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         qhead_per_kvhead_divmod: Optional[FastDivmodDivisorV2] = None,
+        sparse_work=None,
     ):
         warp_idx_in_wg = cute.arch.make_warp_uniform(cute.arch.warp_idx()) % 4
 
@@ -946,6 +968,11 @@ class FlashAttentionBackwardSm90:
             work_tile = tile_scheduler.initial_work_tile_info()
             while work_tile.is_valid_tile:
                 n_block, head_idx, batch_idx, _ = work_tile.tile_idx
+                q_range = None
+                partial_slot = Int32(-1)
+                if const_expr(sparse_work is not None):
+                    n_block, head_idx, batch_idx, q_begin, q_end, partial_slot = sparse_work
+                    q_range = (q_begin, q_end)
                 seqlen = SeqlenInfoCls(batch_idx)
                 if const_expr(self.ragged_kv_tma) and batch_idx != kv_desc_batch_idx:
                     # Shrink the rows extent (mode 0) of K and V to this sequence's end: packed
@@ -1112,6 +1139,7 @@ class FlashAttentionBackwardSm90:
                             Q_stage_eq_dO_stage=(self.Q_stage == self.dO_stage),
                             q_subtile_factor=self.q_subtile_factor,
                             m_block_max=m_block_max,
+                            q_range=q_range,
                         )
 
                 tile_scheduler.prefetch_next_work()
@@ -1243,6 +1271,8 @@ class FlashAttentionBackwardSm90:
         fastdiv_mods=(None, None),
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         qhead_per_kvhead_divmod: Optional[FastDivmodDivisorV2] = None,
+        sparse_work=None,
+        sparse_q_split=None,
         is_dQ_wg: cutlass.Constexpr[bool] = True,
     ):
         warp_group_idx = cute.arch.make_warp_uniform(tidx // self.num_threads_per_warp_group)
@@ -1397,6 +1427,11 @@ class FlashAttentionBackwardSm90:
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
             n_block, head_idx, batch_idx, _ = work_tile.tile_idx
+            q_range = None
+            partial_slot = Int32(-1)
+            if const_expr(sparse_work is not None):
+                n_block, head_idx, batch_idx, q_begin, q_end, partial_slot = sparse_work
+                q_range = (q_begin, q_end)
             seqlen = SeqlenInfoCls(batch_idx)
 
             recompute_fastdiv_mods_q = const_expr(
@@ -1508,31 +1543,40 @@ class FlashAttentionBackwardSm90:
                         score_mod_bwd_fn=score_mod_bwd_fn_cur,
                         q_subtile_factor=self.q_subtile_factor,
                         m_block_max=m_block_max,
+                        q_range=q_range,
                         aux_data=aux_data,
                     )
 
                 if const_expr(self.qhead_per_kvhead == 1):
                     acc_dK.store(acc_dK.load() * softmax_scale)
-                self.epilogue_dKV(
-                    acc_dV,
-                    mdV,
-                    sV,
-                    acc_dK,
-                    mdK,
-                    sK,
-                    seqlen,
-                    tma_atom_dK,
-                    tma_atom_dV,
-                    tiled_mma_dK,
-                    tiled_mma_dV,
-                    tidx,
-                    n_block,
-                    head_idx,
-                    batch_idx,
-                    qhead_per_kvhead_divmod,
-                    mdK_semaphore,
-                    mdV_semaphore,
-                )
+                store_direct = True
+                if const_expr(sparse_q_split is not None):
+                    if partial_slot >= 0:
+                        _, partial_dk, partial_dv = sparse_q_split
+                        self.store_dkv_partial(acc_dK, tiled_mma_dK, partial_dk, partial_slot, tidx, self.tile_hdim)
+                        self.store_dkv_partial(acc_dV, tiled_mma_dV, partial_dv, partial_slot, tidx, self.tile_hdimv)
+                        store_direct = False
+                if store_direct:
+                    self.epilogue_dKV(
+                        acc_dV,
+                        mdV,
+                        sV,
+                        acc_dK,
+                        mdK,
+                        sK,
+                        seqlen,
+                        tma_atom_dK,
+                        tma_atom_dV,
+                        tiled_mma_dK,
+                        tiled_mma_dV,
+                        tidx,
+                        n_block,
+                        head_idx,
+                        batch_idx,
+                        qhead_per_kvhead_divmod,
+                        mdK_semaphore,
+                        mdV_semaphore,
+                    )
             else:
                 # KV tile with zero Q blocks produces no dK/dV; write zeros.
                 if const_expr(self.use_block_sparsity or self.is_local or self.is_varlen_q):
@@ -1743,6 +1787,15 @@ class FlashAttentionBackwardSm90:
         return consumer_state_Q, consumer_state_dO
 
     @cute.jit
+    def store_dkv_partial(self, acc, tiled_mma, partial, slot, tidx, channels: cutlass.Constexpr):
+        first = partial[slot, None, None]
+        tile = cute.make_tensor(first.iterator, cute.make_layout((self.tile_n, channels), stride=(channels, 1)))
+        if const_expr(self.dKV_swapAB):
+            tile = layout_utils.transpose_view(tile)
+        dst = tiled_mma.get_slice(tidx).partition_C(tile)
+        cute.autovec_copy(acc, dst)
+
+    @cute.jit
     def epilogue_dKV(
         self,
         acc_dV: cute.Tensor,
@@ -1903,6 +1956,7 @@ class FlashAttentionBackwardSm90:
         SeqlenInfoCls: cutlass.Constexpr[Callable],
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
         mdQ_semaphore: Optional[cute.Tensor] = None,
+        sparse_work=None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         # warp-local thread index (dQaccum_store runs on warp 1, global tidx 32-63)
@@ -1913,6 +1967,11 @@ class FlashAttentionBackwardSm90:
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
             n_block, head_idx, batch_idx, _ = work_tile.tile_idx
+            q_range = None
+            partial_slot = Int32(-1)
+            if const_expr(sparse_work is not None):
+                n_block, head_idx, batch_idx, q_begin, q_end, partial_slot = sparse_work
+                q_range = (q_begin, q_end)
             seqlen = SeqlenInfoCls(batch_idx)
             if const_expr(not seqlen.has_cu_seqlens_q):
                 mdQaccum_cur = mdQaccum[None, head_idx, batch_idx]
@@ -2024,6 +2083,7 @@ class FlashAttentionBackwardSm90:
                         gdQaccum,
                         q_subtile_factor=self.q_subtile_factor,
                         m_block_max=m_block_max,
+                        q_range=q_range,
                         num_dQ_warp_groups=self.num_wg_dQ,
                         num_threads_per_warp_group=self.num_threads_per_warp_group,
                         tma_copy_bytes_dQ=self.tma_copy_bytes["dQ"],
