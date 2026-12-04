@@ -790,7 +790,7 @@ class FlashAttentionBackwardSm90:
         sparse_work = None
         valid_work = Boolean(True)
         if const_expr(sparse_q_split is not None):
-            schedule, _, _ = sparse_q_split
+            schedule = sparse_q_split[0]
             work_idx, _, _ = cute.arch.block_idx()
             sparse_work = (
                 schedule[work_idx, 0],
@@ -1553,7 +1553,7 @@ class FlashAttentionBackwardSm90:
                 if const_expr(self.qhead_per_kvhead == 1):
                     acc_dK.store(acc_dK.load() * softmax_scale)
                 store_direct = True
-                if const_expr(sparse_q_split is not None):
+                if const_expr(sparse_q_split is not None and self.qhead_per_kvhead == 1):
                     if partial_slot >= 0:
                         _, partial_dk, partial_dv = sparse_q_split
                         self.store_dkv_partial(acc_dK, tiled_mma_dK, partial_dk, partial_slot, tidx, self.tile_hdim)

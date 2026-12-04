@@ -2556,22 +2556,33 @@ def _flash_attn_bwd(
                 )
     _sm90_sparse_q_split = None
     split_destinations = None
+    gqa_split_q = (
+        dKV_postprocess
+        and (head_dim, head_dim_v) == (128, 128)
+        and cu_seqlens_q is None and cu_seqlens_k is None
+        and seqused_q is None and seqused_k is None
+    )
     if (
         arch // 10 == 9 and normalized_block_sparse_tensors is not None
         and not fake_mode and not deterministic and not causal and not local
-        and batch_size == 1 and num_head == num_head_kv
-        and (tile_m, tile_n, head_dim, head_dim_v) == (64, 128, 192, 128)
+        and (tile_m, tile_n) == (64, 128)
+        and (
+            (batch_size == 1 and num_head == num_head_kv and (head_dim, head_dim_v) == (192, 128))
+            or gqa_split_q
+        )
         and dk.stride(-1) == 1 and dv.stride(-1) == 1
     ):
         budget = int(os.environ.get("FLASH_ATTENTION_SM90_SPARSE_Q_SPLIT_BUDGET", "0"))
         counts = normalized_block_sparse_tensors.mask_block_cnt
         # The experimental planner sorts all tile counts in a single Triton program.
-        if budget > 0 and counts.numel() <= 1024:
+        # A budget of -1 provides a sort-only control for GQA benchmarks.
+        if (budget > 0 or (budget == -1 and gqa_split_q)) and counts.numel() <= 1024:
             from flash_attn.cute.sm90_sparse_q_split import prepare_split_q
 
-            budget = min(budget, get_num_sms_for_selection(device.index, arch))
+            budget = max(0, min(budget, get_num_sms_for_selection(device.index, arch)))
             _sm90_sparse_q_split, split_destinations = prepare_split_q(
-                counts, normalized_block_sparse_tensors.full_block_cnt, budget
+                counts, normalized_block_sparse_tensors.full_block_cnt, budget,
+                workspace=not gqa_split_q,
             )
     # Everything that selects codegen comes from the config or the problem facts below.
     compile_key = (

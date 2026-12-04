@@ -100,3 +100,67 @@ def test_split_q_planner_without_full_lists():
     assert sorted(seen[1]) == [(0, 1, 2), (1, 2, 3)]
     assert seen[2] == [(0, 1, -1)]
     assert seen[3] == [(0, 0, -1)]
+
+
+@cute.jit
+def _gqa_mask(b, h, q, k, seqlen_info, aux):
+    return (k // 128 + b + h) % 4 < 3 - q // 128
+
+
+def _gqa_reference(b, h, q, k):
+    return (k // 128 + b + h) % 4 < 3 - q // 128
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_gqa_split_q_uses_existing_fp32_accumulation(monkeypatch, dtype):
+    torch.manual_seed(2757)
+    batch, sq, sk, heads, kv_heads, dim = 2, 383, 511, 4, 2, 128
+    options = dict(device="cuda", dtype=dtype, requires_grad=True)
+    q = torch.randn(batch, sq, heads, dim, **options)
+    k = torch.randn(batch, sk, kv_heads, dim, **options)
+    v = torch.randn_like(k, requires_grad=True)
+    dout = torch.randn_like(q)
+    mask = create_block_mask(_gqa_reference, batch, heads, sq, sk, device="cuda", BLOCK_SIZE=128)
+    forward = BlockSparseTensorsTorch(
+        mask.kv_num_blocks, mask.kv_indices, mask.full_kv_num_blocks,
+        mask.full_kv_indices, block_size=(128, 128),
+    )
+    backward = BlockSparseTensorsTorch(
+        mask.q_num_blocks, mask.q_indices, mask.full_q_num_blocks,
+        mask.full_q_indices, block_size=(128, 128),
+    )
+
+    def gradients():
+        out, _ = flash_attn_func(
+            q, k, v, mask_mod=_gqa_mask, block_sparse_tensors=forward,
+            block_sparse_tensors_bwd=backward, pack_gqa=False,
+        )
+        return torch.autograd.grad(out, (q, k, v), dout)
+
+    monkeypatch.delenv("FLASH_ATTENTION_SM90_SPARSE_Q_SPLIT_BUDGET", raising=False)
+    baseline = gradients()
+    monkeypatch.setenv("FLASH_ATTENTION_SM90_SPARSE_Q_SPLIT_BUDGET", "16")
+    with (
+        patch.object(split_q, "prepare_split_q", wraps=split_q.prepare_split_q) as prepare,
+        patch.object(split_q, "finalize_split_q") as merge,
+    ):
+        split = gradients()
+    prepare.assert_called_once()
+    assert prepare.call_args.kwargs["workspace"] is False
+    merge.assert_not_called()
+
+    b = torch.arange(batch, device=q.device)[:, None, None, None]
+    h = torch.arange(heads, device=q.device)[None, :, None, None]
+    qi = torch.arange(sq, device=q.device)[None, None, :, None]
+    ki = torch.arange(sk, device=q.device)[None, None, None, :]
+    keep = _gqa_reference(b, h, qi, ki)
+    qf, kf, vf = [x.detach().float().transpose(1, 2).requires_grad_() for x in (q, k, v)]
+    ratio = heads // kv_heads
+    scores = qf @ kf.repeat_interleave(ratio, dim=1).transpose(-2, -1) / math.sqrt(dim)
+    out = scores.masked_fill(~keep, -torch.inf).softmax(dim=-1) @ vf.repeat_interleave(ratio, dim=1)
+    ref = torch.autograd.grad(out, (qf, kf, vf), dout.transpose(1, 2).float())
+    for base, got, expected in zip(baseline, split, ref):
+        expected = expected.transpose(1, 2)
+        for grad in (base, got):
+            rel_l2 = (grad.float() - expected).norm() / expected.norm()
+            assert rel_l2 < 0.005
