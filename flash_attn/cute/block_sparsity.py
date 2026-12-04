@@ -49,6 +49,54 @@ class BlockSparseTensorsTorch(NamedTuple):
     spt: bool | None = None
 
 
+class Sm90BlockSparseBwdPlan:
+    """Prepare a reusable KV128 backward plan from a fixed-length BlockMask.
+
+    Pass this plan as `block_sparse_tensors_bwd` to `flash_attn_func`.
+    Prepare it before CUDA Graph capture. Planning reads the counts on the host
+    once. Rebuild the plan if the mask metadata or batch/head layout changes.
+    """
+
+    def __init__(
+        self,
+        tensors: BlockSparseTensorsTorch,
+        *,
+        batch_size: int,
+        num_heads: int,
+        num_heads_kv: int,
+    ):
+        self._tensors = tensors
+        self._plan = None
+        self.split_q_budget = 0
+        partial = tensors.mask_block_cnt
+        self._shape = (batch_size, num_heads, partial.shape[-1])
+        self._num_heads_kv = num_heads_kv
+        if (
+            partial.device.type != "cuda"
+            or partial.ndim != 3
+            or not 0 < batch_size * num_heads * partial.shape[-1] <= 1024
+            or (num_heads == num_heads_kv and batch_size != 1)
+        ):
+            return
+        device = torch.cuda.get_device_properties(partial.device)
+        if device.major != 9:
+            return
+
+        from flash_attn.cute.sm90_sparse_q_split import choose_sparse_q_schedule, prepare_split_q_schedule
+
+        partial = partial.expand(self._shape)
+        full = tensors.full_block_cnt
+        full = full.expand(self._shape) if full is not None else None
+        counts = partial if full is None else partial + full
+        needs_merge = num_heads == num_heads_kv
+        reorder, budget = choose_sparse_q_schedule(
+            counts.flatten().tolist(), device.multi_processor_count, needs_merge=needs_merge,
+        )
+        if reorder:
+            self._plan = prepare_split_q_schedule(partial, full, budget, write_empty=needs_merge)
+            self.split_q_budget = budget
+
+
 def _ordered_to_dense_simple(
     num_blocks: torch.Tensor,
     indices: torch.Tensor,

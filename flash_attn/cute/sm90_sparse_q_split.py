@@ -1,5 +1,7 @@
 """Experimental split-Q planning and FP32 gradient reduction for SM90 KV128."""
 
+import heapq
+
 import torch
 import triton
 import triton.language as tl
@@ -26,7 +28,7 @@ def _plan(
     effective = tl.minimum(CAP, tl.sum((count >= 2).to(tl.int32), axis=0))
     ranked = tl.sort(count * RANK_WIDTH + (RANK_WIDTH - 1 - rank), descending=True)
     tile = RANK_WIDTH - 1 - ranked % RANK_WIDTH
-    if WRITE_EMPTY:
+    if WRITE_EMPTY and CAP > 0:
         tl.store(destinations + rank, tl.where(rank < effective, tile, -1), rank < CAP)
 
     job = tl.arange(0, JOB_WIDTH)
@@ -87,25 +89,61 @@ def _merge(
             tl.store(dv + row * DV_ROW + h * DV_HEAD + dim, total, row < S)
 
 
-def prepare_split_q(partial_counts, full_counts, budget, *, workspace=True):
+def choose_sparse_q_schedule(counts: list[int], sms: int, *, needs_merge: bool) -> tuple[bool, int]:
+    """Return whether to reorder CTA work and the number of KV tiles to split."""
+    def makespan(tasks):
+        available = [0] * sms
+        for cost in tasks:
+            heapq.heapreplace(available, available[0] + cost + 1)
+        return max(available)
+
+    ordered = sorted(counts, reverse=True)
+    original_score = makespan(counts)
+    ordered_score = makespan(ordered)
+    best_budget, best_score = 0, ordered_score
+    for budget in (16, 32, 64):
+        if budget > min(len(ordered), sms) or ordered[budget - 1] < 2:
+            continue
+        halves = [part for cost in ordered[:budget] for part in (cost // 2, cost - cost // 2)]
+        score = makespan(sorted(ordered[budget:] + halves, reverse=True))
+        if needs_merge:
+            score += 1 + budget / 32
+        if score < best_score:
+            best_budget, best_score = budget, score
+    if best_score <= 0.9 * ordered_score:
+        return True, best_budget
+    return ordered_score <= 0.95 * original_score, 0
+
+
+def prepare_split_q_schedule(partial_counts, full_counts, budget, *, write_empty):
     batch_size, heads, nblocks = partial_counts.shape
     tiles = batch_size * heads * nblocks
     capacity = min(budget, tiles)
     device = partial_counts.device
     schedule = torch.empty((tiles + capacity, 6), device=device, dtype=torch.int32)
-    destinations = torch.empty((capacity if workspace else 0,), device=device, dtype=torch.int32)
+    destinations = torch.empty((capacity if write_empty else 0,), device=device, dtype=torch.int32)
     full_strides = full_counts.stride() if full_counts is not None else (0, 0, 0)
     _plan[(1,)](
         partial_counts, full_counts if full_counts is not None else partial_counts,
         schedule, destinations, nblocks, heads, tiles, capacity,
-        partial_counts.stride(), full_strides, full_counts is not None, workspace,
+        partial_counts.stride(), full_strides, full_counts is not None, write_empty,
         triton.next_power_of_2(tiles), triton.next_power_of_2(tiles + capacity),
     )
-    if not workspace:
+    return schedule, destinations
+
+
+def allocate_split_q_workspace(schedule, destinations):
+    if destinations.numel() == 0:
         return (schedule,), None
-    partial_dk = torch.empty((2 * capacity, 128, 192), device=device, dtype=torch.float32)
-    partial_dv = torch.empty((2 * capacity, 128, 128), device=device, dtype=torch.float32)
+    parts = 2 * destinations.numel()
+    partial_dk = torch.empty((parts, 128, 192), device=schedule.device, dtype=torch.float32)
+    partial_dv = torch.empty((parts, 128, 128), device=schedule.device, dtype=torch.float32)
     return (schedule, partial_dk, partial_dv), destinations
+
+
+def prepare_split_q(partial_counts, full_counts, budget, *, workspace=True):
+    plan = prepare_split_q_schedule(partial_counts, full_counts, budget, write_empty=workspace)
+    return allocate_split_q_workspace(*plan)
 
 
 def finalize_split_q(destinations, partial_dk, partial_dv, dk, dv):
