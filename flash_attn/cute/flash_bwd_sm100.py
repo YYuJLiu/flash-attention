@@ -2365,6 +2365,27 @@ class FlashAttentionBackwardSm100:
     # Q-side loaders of one query head (or packed group). With head_loop the tile's
     # head_idx is the KV head and these are rebuilt per sub-group.
     # plain Python helper (not a nested closure: the DSL rejects captures inside staged loops)
+    def _q_tma_loader(self, atom, coord, layout, src, dst, pipeline, mask, desc, use_bounds):
+        load, _, _ = copy_utils.tma_get_copy_fn(
+            atom, coord, layout, src, dst, mcast_mask=mask,
+            **({"tma_desc_ptr": desc} if const_expr(desc is not None and use_bounds is None) else {}),
+        )
+        load = copy_utils.tma_producer_copy_fn(load, pipeline)
+        if const_expr(use_bounds is not None):
+            bounded, _, _ = copy_utils.tma_get_copy_fn(
+                atom, coord, layout, src, dst, mcast_mask=mask, tma_desc_ptr=desc
+            )
+            bounded = copy_utils.tma_producer_copy_fn(bounded, pipeline)
+            load = partial(self._load_q_with_bounds, load, bounded, use_bounds)
+        return load
+
+    @cute.jit
+    def _load_q_with_bounds(self, load, bounded, use_bounds, src_idx, producer_state):
+        if use_bounds:
+            bounded(src_idx, producer_state=producer_state)
+        else:
+            load(src_idx, producer_state=producer_state)
+
     def _q_side_loaders(
         self,
         head_q,
@@ -2396,6 +2417,7 @@ class FlashAttentionBackwardSm100:
         q_do_mcast_mask,
         block_in_cluster_coord_vmnk,
         q_desc_ptrs,
+        use_q_bounds,
     ) -> "QSideLoaders":
         mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_q]
         if const_expr(not seqlen.has_cu_seqlens_q):
@@ -2422,16 +2444,10 @@ class FlashAttentionBackwardSm100:
         tSgQ = thr_mma_S.partition_B(gQ)
         gLSE = cute.local_tile(mLSE_cur, (self.tile_m,), (None,))
         gdPsum = cute.local_tile(mdPsum_cur, (self.tile_m,), (None,))
-        load_Q, _, _ = copy_utils.tma_get_copy_fn(
-            tma_atom_Q,
-            cta_coord=block_in_cluster_coord_vmnk[1],
-            cta_layout=b_cta_layout,
-            src_tensor=tSgQ,
-            dst_tensor=sQ,
-            mcast_mask=q_do_mcast_mask,
-            **({"tma_desc_ptr": q_desc_ptrs[0]} if const_expr(self.ragged_q_tma) else {}),
+        load_Q = self._q_tma_loader(
+            tma_atom_Q, block_in_cluster_coord_vmnk[1], b_cta_layout, tSgQ, sQ,
+            pipeline_Q, q_do_mcast_mask, q_desc_ptrs[0], use_q_bounds,
         )
-        load_Q = copy_utils.tma_producer_copy_fn(load_Q, pipeline_Q)
 
         # (2) dP = V @ dO.T
         load_dOt = None
@@ -2440,46 +2456,28 @@ class FlashAttentionBackwardSm100:
                 mdOt_cur, cute.select(self.mma_tiler_vdo, mode=[1, 2]), (None, 0)
             )
             tdPgdO = thr_mma_dP.partition_B(gdOt)
-            load_dOt, _, _ = copy_utils.tma_get_copy_fn(
-                tma_atom_dOt,
-                cta_coord=block_in_cluster_coord_vmnk[1],
-                cta_layout=b_cta_layout,
-                src_tensor=tdPgdO,
-                dst_tensor=sdOt,
-                mcast_mask=q_do_mcast_mask,
-                **({"tma_desc_ptr": q_desc_ptrs[3]} if const_expr(self.ragged_q_tma) else {}),
+            load_dOt = self._q_tma_loader(
+                tma_atom_dOt, block_in_cluster_coord_vmnk[1], b_cta_layout, tdPgdO, sdOt,
+                pipeline_dO, q_do_mcast_mask, q_desc_ptrs[3], use_q_bounds,
             )
-            load_dOt = copy_utils.tma_producer_copy_fn(load_dOt, pipeline_dO)
 
         # (3) dV += P.T @ dO
         gdO = cute.local_tile(mdO_cur, cute.select(self.mma_tiler_pdo, mode=[1, 2]), (0, None))
         tdVgdO = thr_mma_dV.partition_B(gdO)
-        load_dO, _, _ = copy_utils.tma_get_copy_fn(
-            tma_atom_dO,
-            cta_coord=block_in_cluster_coord_vmnk[1],
-            cta_layout=b_cta_layout,
-            src_tensor=tdVgdO,
-            dst_tensor=sdO,
-            mcast_mask=q_do_mcast_mask,
-            **({"tma_desc_ptr": q_desc_ptrs[1]} if const_expr(self.ragged_q_tma) else {}),
+        load_dO = self._q_tma_loader(
+            tma_atom_dO, block_in_cluster_coord_vmnk[1], b_cta_layout, tdVgdO, sdO,
+            pipeline_dO, q_do_mcast_mask, q_desc_ptrs[1], use_q_bounds,
         )
-        load_dO = copy_utils.tma_producer_copy_fn(load_dO, pipeline_dO)
 
         # (4) dK += dS.T @ Q (2-CTA: needs separate Qt load)
         load_Qt = None
         if const_expr(tma_atom_Qt is not None):
             gQt = cute.local_tile(mQt_cur, cute.select(self.mma_tiler_dsq, mode=[1, 2]), (0, None))
             tdKgQt = thr_mma_dK.partition_B(gQt)
-            load_Qt, _, _ = copy_utils.tma_get_copy_fn(
-                tma_atom_Qt,
-                cta_coord=block_in_cluster_coord_vmnk[1],
-                cta_layout=b_cta_layout,
-                src_tensor=tdKgQt,
-                dst_tensor=sQt,
-                mcast_mask=q_do_mcast_mask,
-                **({"tma_desc_ptr": q_desc_ptrs[2]} if const_expr(self.ragged_q_tma) else {}),
+            load_Qt = self._q_tma_loader(
+                tma_atom_Qt, block_in_cluster_coord_vmnk[1], b_cta_layout, tdKgQt, sQt,
+                pipeline_Qt, q_do_mcast_mask, q_desc_ptrs[2], use_q_bounds,
             )
-            load_Qt = copy_utils.tma_producer_copy_fn(load_Qt, pipeline_Qt)
         return QSideLoaders(
             load_Q=load_Q,
             load_dO=load_dO,
@@ -2602,6 +2600,10 @@ class FlashAttentionBackwardSm100:
             q_tma_row_dimensions = _tma_row_dimensions(
                 ((mQ, (0, 1)), (mdO, (1, 1)), (mQt, (1, 1)), (mdOt, (0, 1)))
             )
+        skip_full_q_tiles = const_expr(
+            self.ragged_q_tma and self.pack_gqa and not self.use_block_sparsity
+            and self.cta_schedule == CtaSchedule.TWO_CTA_PIPELINED
+        )
         kv_desc_ptrs = (None, None, None)
         q_desc_ptrs = (None, None, None, None)
         if const_expr(self.ragged_kv_tma or self.ragged_q_tma):
@@ -2624,12 +2626,14 @@ class FlashAttentionBackwardSm100:
             )
             kv_desc_ptrs = desc_ptrs[:kv_desc_count] + (None,) * (3 - kv_desc_count)
             q_desc_ptrs = desc_ptrs[kv_desc_count:] + (None,) * (4 - q_desc_count)
-            for atom, gmem_ptr in zip(atoms, tensormap_gmem):
+            init_count = kv_desc_count if const_expr(skip_full_q_tiles) else len(atoms)
+            for atom, gmem_ptr in zip(atoms[:init_count], tensormap_gmem[:init_count]):
                 tensormap_manager.init_tensormap_from_atom(atom, gmem_ptr, self.load_warp_id)
             tensormap_manager.fence_tensormap_initialization()
         # The K/V extent depends on the batch only: rewrite the descriptors when it changes.
         kv_desc_batch_idx = Int32(-1)
         q_desc_batch_idx = Int32(-1)
+        q_desc_initialized = False
         tile_scheduler = TileSchedulerCls()
         work_tile = tile_scheduler.initial_work_tile_info()
         while work_tile.is_valid_tile:
@@ -2675,7 +2679,18 @@ class FlashAttentionBackwardSm100:
                 for p in tensormap_gmem[:kv_desc_count]:
                     tensormap_manager.fence_tensormap_update(p)
                     cute.arch.inline_ptx("prefetch.tensormap [{$r0}];", read_only_args=[p.toint()])
-            if const_expr(self.ragged_q_tma) and batch_idx != q_desc_batch_idx:
+            use_q_bounds = None
+            should_update_q_desc = batch_idx != q_desc_batch_idx
+            if const_expr(skip_full_q_tiles):
+                # All four copies use the same half-open range in packed Q rows.
+                use_q_bounds = m_block_max * self.tile_m > seqlen.seqlen_q * self.pack_factor
+                should_update_q_desc = should_update_q_desc and process_tile and use_q_bounds
+            if const_expr(self.ragged_q_tma) and should_update_q_desc:
+                if const_expr(skip_full_q_tiles) and not q_desc_initialized:
+                    for atom, ptr in zip(q_atoms, tensormap_gmem[kv_desc_count:]):
+                        tensormap_manager.init_tensormap_from_atom(atom, ptr, self.load_warp_id)
+                    tensormap_manager.fence_tensormap_initialization()
+                    q_desc_initialized = True
                 q_desc_batch_idx = batch_idx
                 q_rows_end = (
                     seqlen.offset_q + seqlen.seqlen_q
@@ -2824,6 +2839,7 @@ class FlashAttentionBackwardSm100:
                     q_do_mcast_mask,
                     block_in_cluster_coord_vmnk,
                     q_desc_ptrs,
+                    use_q_bounds,
                 )
                 for g in range(n_groups)
             ]
